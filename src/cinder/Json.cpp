@@ -28,17 +28,17 @@
 
 namespace cinder {
 
-Json loadJson( const cinder::fs::path &path, bool stripComments )
+CiJson loadJson( const cinder::fs::path &path, bool stripComments )
 {
-	return Json::parse( ci::loadString( loadFile( path ) ), nullptr, true, stripComments );
+	return CiJson::parse( ci::loadString( loadFile( path ) ), nullptr, true, stripComments );
 }
 
-Json loadJson( const DataSourceRef &dataSource, bool stripComments )
+CiJson loadJson( const DataSourceRef &dataSource, bool stripComments )
 {
-	return Json::parse( ci::loadString( dataSource ), nullptr, true, stripComments );
+	return CiJson::parse( ci::loadString( dataSource ), nullptr, true, stripComments );
 }
 
-void writeJson( const cinder::fs::path &path, const Json &json, int indent )
+void writeJson( const cinder::fs::path &path, const CiJson &json, int indent )
 {
 	std::ofstream ofs;
 	ofs.open( path.string().c_str(), std::ofstream::out );
