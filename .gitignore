@@ -82,3 +82,6 @@ imgui.ini
 .claude/
 AGENTS.md
 GEMINI.md
+
+# videodromm: our own blocks are separate git repos (the line above is a character class and lets them through)
+/blocks/Cinder-*/
