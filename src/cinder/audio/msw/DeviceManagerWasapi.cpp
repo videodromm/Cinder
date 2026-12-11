@@ -282,8 +282,14 @@ void DeviceManagerWasapi::parseDevices( DeviceInfo::Usage usage )
 	::IMMDeviceEnumerator *enumerator;
 	const ::CLSID CLSID_MMDeviceEnumerator = __uuidof( ::MMDeviceEnumerator );
 	const ::IID IID_IMMDeviceEnumerator = __uuidof( ::IMMDeviceEnumerator );
+	// VIDEODROMM PATCH (2026-12-11): every failure below is logged and skipped instead of asserting. This runs again
+	// from OnDeviceStateChanged() when a USB audio device is unplugged (RC-600): a device can vanish mid-enumeration,
+	// and the asserts aborted the app in Debug / crashed it in Release (invalid pointers past a failed call).
 	HRESULT hr = CoCreateInstance( CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void**)&enumerator );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) ) {
+		CI_LOG_E( "CoCreateInstance( MMDeviceEnumerator ) failed, hr: " << std::hex << hr << ", devices not listed" );
+		return;
+	}
 	auto enumeratorPtr =  ci::msw::makeComUnique( enumerator );
 
 	::EDataFlow dataFlow = ( usage == DeviceInfo::Usage::INPUT ? eCapture : eRender );
@@ -295,12 +301,18 @@ void DeviceManagerWasapi::parseDevices( DeviceInfo::Usage usage )
 	// - note that PKEY_AudioEngine_DeviceFormat returns null below when parsing an unplugged device
 	//hr = enumerator->EnumAudioEndpoints( dataFlow, DEVICE_STATEMASK_ALL, &devices );
 
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) ) {
+		CI_LOG_E( "EnumAudioEndpoints failed, hr: " << std::hex << hr );
+		return;
+	}
 	auto devicesPtr = ci::msw::makeComUnique( devices );
 
 	UINT numDevices;
 	hr = devices->GetCount( &numDevices );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) ) {
+		CI_LOG_E( "IMMDeviceCollection::GetCount failed, hr: " << std::hex << hr );
+		return;
+	}
 
 	for ( UINT i = 0; i < numDevices; i++ )	{
 		DeviceInfo devInfo;
@@ -308,60 +320,87 @@ void DeviceManagerWasapi::parseDevices( DeviceInfo::Usage usage )
 
 		::IMMDevice *deviceImm;
 		hr = devices->Item( i, &deviceImm );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) ) {
+			CI_LOG_W( "audio device " << i << " skipped (Item), hr: " << std::hex << hr );
+			continue;
+		}
 		auto devicePtr = ci::msw::makeComUnique( deviceImm );
 
 		::IPropertyStore *properties;
 		hr = deviceImm->OpenPropertyStore( STGM_READ, &properties );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) ) {
+			CI_LOG_W( "audio device " << i << " skipped (OpenPropertyStore), hr: " << std::hex << hr );
+			continue;
+		}
 		auto propertiesPtr = ci::msw::makeComUnique( properties );
 
 		::PROPVARIANT nameVar;
+		::PropVariantInit( &nameVar );
 		hr = properties->GetValue( PKEY_Device_FriendlyName, &nameVar );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) || nameVar.vt != VT_LPWSTR || ! nameVar.pwszVal ) {
+			CI_LOG_W( "audio device " << i << " skipped (no name), hr: " << std::hex << hr );
+			::PropVariantClear( &nameVar );
+			continue;
+		}
 		devInfo.mName = ci::msw::toUtf8String( nameVar.pwszVal );
+		::PropVariantClear( &nameVar );
 
 		LPWSTR endpointIdLpwStr;
 		hr = deviceImm->GetId( &endpointIdLpwStr );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) ) {
+			CI_LOG_W( "audio device '" << devInfo.mName << "' skipped (GetId), hr: " << std::hex << hr );
+			continue;
+		}
 
-		DWORD endpointState;
+		DWORD endpointState = 0;
 		hr = deviceImm->GetState( &endpointState );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) ) {
+			CI_LOG_W( "audio device '" << devInfo.mName << "' skipped (GetState), hr: " << std::hex << hr );
+			::CoTaskMemFree( endpointIdLpwStr );
+			continue;
+		}
 
 		devInfo.mEndpointId = wstring( endpointIdLpwStr );
 		devInfo.mKey = ci::msw::toUtf8String( devInfo.mEndpointId );
 		devInfo.mState = endpointState;
 		::CoTaskMemFree( endpointIdLpwStr );
-		
+
 		::PROPVARIANT formatVar;
+		::PropVariantInit( &formatVar );
 		hr = properties->GetValue( PKEY_AudioEngine_DeviceFormat, &formatVar );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) || formatVar.vt != VT_BLOB || ! formatVar.blob.pBlobData || formatVar.blob.cbSize < sizeof( ::WAVEFORMATEX ) ) {
+			CI_LOG_W( "audio device '" << devInfo.mName << "' skipped (no format), hr: " << std::hex << hr );
+			::PropVariantClear( &formatVar );
+			continue;
+		}
 		::WAVEFORMATEX *format = (::WAVEFORMATEX *)formatVar.blob.pBlobData;
 
 		devInfo.mNumChannels = format->nChannels;
 		devInfo.mSampleRate = format->nSamplesPerSec;
+		::PropVariantClear( &formatVar );
 
 		// activate IAudioClient to get the default device period (for frames-per-block)
 		{
 			::IAudioClient *audioClient;
 			HRESULT hr = deviceImm->Activate( __uuidof( ::IAudioClient ), CLSCTX_ALL, NULL, (void**)&audioClient );
-			ASSERT_HR_OK( hr );
+			if( FAILED( hr ) ) {
+				CI_LOG_W( "audio device '" << devInfo.mName << "' skipped (Activate IAudioClient), hr: " << std::hex << hr );
+				continue;
+			}
 
 			auto audioClientPtr = ci::msw::makeComUnique( audioClient );
 
 			::REFERENCE_TIME defaultDevicePeriod = 0; // engine time, this is for shared mode
 			::REFERENCE_TIME minDevicePeriod = 0; // this is for exclusive mode
 			hr = audioClient->GetDevicePeriod( &defaultDevicePeriod, &minDevicePeriod );
-			if( hr == AUDCLNT_E_UNSUPPORTED_FORMAT ) {
-				// noticed this once in a blue moon when a device is re-plugged in.
-				CI_LOG_W( "IAudioClient::GetDevicePeriod() failed with return code AUDCLNT_E_UNSUPPORTED_FORMAT for "
+			if( FAILED( hr ) ) {
+				// AUDCLNT_E_UNSUPPORTED_FORMAT: noticed this once in a blue moon when a device is re-plugged in.
+				CI_LOG_W( "IAudioClient::GetDevicePeriod() failed (hr: " << std::hex << hr << ") for "
 					<< ( usage ==  DeviceInfo::Usage::INPUT ? "input" : "output" ) <<" Device named: '" << devInfo.mName << "'" );
 
 				devInfo.mFramesPerBlock = 512; // set to a reasonable default for windows.
 			}
 			else {
-				ASSERT_HR_OK( hr );
 				devInfo.mFramesPerBlock = hundredNanoSecondsToFrames( defaultDevicePeriod, devInfo.mSampleRate );
 			}
 		}
@@ -426,7 +465,13 @@ STDMETHODIMP DeviceManagerWasapi::Impl::OnDeviceStateChanged( LPCWSTR device_id,
 	if( ! device ) {
 		// device may not be present if it was unplugged or disabled
 		CI_LOG_I( "device with id not present, rebuilding device set.." );
+		// VIDEODROMM PATCH (2026-12-11): this runs on a Windows thread-pool thread (MMDevAPI), where COM isn't
+		// initialized: CoCreateInstance in parseDevices() failed and asserted (abort) on unplugging a USB audio device.
+		// Initialize COM (MTA, as fits a pool thread) for this call only; RPC_E_CHANGED_MODE = already initialized.
+		HRESULT hrCom = ::CoInitializeEx( NULL, COINIT_MULTITHREADED );
 		mParent->rebuildDeviceInfoSet();
+		if( SUCCEEDED( hrCom ) )
+			::CoUninitialize();
 	}
 
 	device = getDevice( device_id );
