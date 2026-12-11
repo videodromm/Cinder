@@ -726,7 +726,18 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 	uint8_t *head, *tail;
 	uint32_t i = 0;
 	size_t remain = size;
-	
+	// Videodromm (security review 2026-10-11): every read below is checked against what's left of
+	// the packet ("need"); a malformed packet from the network read past the buffer before
+	auto need = [&]( size_t n ) -> bool {
+		if( n <= remain ) return true;
+		CI_LOG_E( "Problem Parsing Message: Mesage with address [" << mAddress << "] truncated." );
+		return false;
+	};
+	if( size == 0 ) {
+		CI_LOG_E( "Problem Parsing Message: empty." );
+		return false;
+	}
+
 	// extract address
 	head = tail = data;
 	while( tail[i] != '\0' && ++i < remain );
@@ -736,10 +747,14 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 	}
 	
 	mAddress.insert( 0, (char*)head, i );
-	
+
+	if( i + getTrailingZeros( i ) >= size ) {
+		CI_LOG_E( "Problem Parsing Message: Mesage with address [" << mAddress << "] has no type tags." );
+		return false;
+	}
 	head += i + getTrailingZeros( i );
 	remain = size - ( head - data );
-	
+
 	i = 0;
 	tail = head;
 	if( head[i++] != ',' ) {
@@ -747,7 +762,11 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 		return false;
 	}
 	
-	// extract types
+	// extract types (the scan starts after the ',', so at least one more byte must be there)
+	if( remain < 2 ) {
+		CI_LOG_E( "Problem Parsing Message:  Mesage with address [" << mAddress << "] not properly formatted; Types not complete." );
+		return false;
+	}
 	while( tail[i] != '\0' && ++i < remain );
 	if( i == remain ) {
 		CI_LOG_E( "Problem Parsing Message:  Mesage with address [" << mAddress << "] not properly formatted; Types not complete." );
@@ -756,6 +775,10 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 	
 	std::vector<char> types( i - 1 );
 	std::copy( head + 1, head + i, types.begin() );
+	if( i + getTrailingZeros( i ) > remain ) {
+		CI_LOG_E( "Problem Parsing Message: Mesage with address [" << mAddress << "] truncated after its types." );
+		return false;
+	}
 	head += i + getTrailingZeros( i );
 	remain = size - ( head - data );
 	
@@ -772,6 +795,7 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 			case 'i':
 			case 'f':
 			case 'r': {
+				if( ! need( sizeof( uint32_t ) ) ) return false;
 				dataView.mSize = sizeof( uint32_t );
 				dataView.mOffset = getCurrentOffset();
 				memcpy( &int32, head, sizeof( uint32_t ) );
@@ -782,6 +806,7 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 			}
 			break;
 			case 'b': {
+				if( ! need( 4 ) ) return false;
 				memcpy( &int32, head, 4 );
 				head += 4;
 				remain -= 4;
@@ -791,6 +816,7 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 					return false;
 				}
 				auto trailingZeros = getTrailingZeros( int32 );
+				if( ! need( (size_t)int32 + trailingZeros ) ) return false;
 				dataView.mSize = int32;
 				dataView.mOffset = getCurrentOffset();
 				appendDataBuffer( &dataView.mSize, sizeof( uint32_t ) );
@@ -803,7 +829,12 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 			case 'S': {
 				tail = head;
 				i = 0;
+				if( ! need( 1 ) ) return false;
 				while( tail[i] != '\0' && ++i < remain );
+				if( i == remain || ! need( i + getTrailingZeros( i ) ) ) {
+					CI_LOG_E( "Problem Parsing Message: Mesage with address [" << mAddress << "] has an unterminated string." );
+					return false;
+				}
 				dataView.mSize = i + getTrailingZeros( i );
 				dataView.mOffset = getCurrentOffset();
 				appendDataBuffer( head, i, getTrailingZeros( i ) );
@@ -815,6 +846,7 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 			case 'h':
 			case 'd':
 			case 't': {
+				if( ! need( sizeof( uint64_t ) ) ) return false;
 				memcpy( &int64, head, sizeof( uint64_t ) );
 				int64 = htonll( int64 );
 				dataView.mSize = sizeof( uint64_t );
@@ -825,6 +857,7 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 			}
 				break;
 			case 'c': {
+				if( ! need( 4 ) ) return false;
 				dataView.mSize = 4;
 				dataView.mOffset = getCurrentOffset();
 				memcpy( &int32, head, 4 );
@@ -835,6 +868,7 @@ bool Message::bufferCache( uint8_t *data, size_t size )
 			}
 				break;
 			case 'm': {
+				if( ! need( sizeof( int ) ) ) return false;
 				dataView.mSize = sizeof( int );
 				dataView.mOffset = getCurrentOffset();
 				appendDataBuffer( head, sizeof( int ) );
@@ -953,7 +987,7 @@ void SenderBase::send( const Bundle &bundle, OnErrorFn onErrorFn, OnCompleteFn o
 
 SenderUdp::SenderUdp( uint16_t localPort, const std::string &destinationHost, uint16_t destinationPort, const protocol &protocol, asio::io_context &service )
 : mSocket( new udp::socket( service ) ), mLocalEndpoint( protocol, localPort ),
-	mRemoteEndpoint( udp::endpoint( address::from_string( destinationHost ), destinationPort ) )
+	mRemoteEndpoint( udp::endpoint( asio::ip::make_address( destinationHost ), destinationPort ) )
 {
 }
 	
@@ -1015,7 +1049,7 @@ void SenderUdp::closeImpl()
 
 SenderTcp::SenderTcp( uint16_t localPort, const string &destinationHost, uint16_t destinationPort, const protocol &protocol, io_context &service, PacketFramingRef packetFraming )
 : mSocket( new tcp::socket( service ) ), mPacketFraming( packetFraming ), mLocalEndpoint( protocol, localPort ),
-	mRemoteEndpoint( tcp::endpoint( address::from_string( destinationHost ), destinationPort ) )
+	mRemoteEndpoint( tcp::endpoint( asio::ip::make_address( destinationHost ), destinationPort ) )
 {
 }
 	
@@ -1184,13 +1218,23 @@ void ReceiverBase::dispatchMethods( uint8_t *data, uint32_t size, const asio::ip
 	
 bool ReceiverBase::decodeData( uint8_t *data, uint32_t size, std::vector<Message> &messages, uint64_t timetag ) const
 {
-	if( ! memcmp( data, "#bundle\0", 8 ) ) {
+	// Videodromm (security review 2026-10-11): every read is checked against the packet size; a
+	// short or malformed packet from any host on the network read past the buffer
+	if( size >= 8 && ! memcmp( data, "#bundle\0", 8 ) ) {
+		if( size < 16 ) {
+			CI_LOG_E( "Problem Parsing Bundle: too short." );
+			return false;
+		}
 		data += 8; size -= 8;
-		
+
 		uint64_t timestamp;
 		memcpy( &timestamp, data, 8 ); data += 8; size -= 8;
-		
+
 		while( size != 0 ) {
+			if( size < 4 ) {
+				CI_LOG_E( "Problem Parsing Bundle: truncated segment size." );
+				return false;
+			}
 			uint32_t seg_size;
 			memcpy( &seg_size, data, 4 );
 			data += 4; size -= 4;
@@ -1544,7 +1588,7 @@ void ReceiverTcp::bindImpl()
 	if( ec )
 		throw osc::Exception( ec );
 	
-	mAcceptor->listen( socket_base::max_connections, ec );
+	mAcceptor->listen( socket_base::max_listen_connections, ec );
 	if( ec )
 		throw osc::Exception( ec );
 }
